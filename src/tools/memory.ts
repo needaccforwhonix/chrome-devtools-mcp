@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {MAX_NAME_LENGTH} from '../formatters/HeapSnapshotFormatter.js';
+import {
+  DEFAULT_MAX_NODE_IDS,
+  HEAP_SNAPSHOT_MAX_NAME_LENGTH,
+} from '../formatters/constants.js';
 import {zod} from '../third_party/index.js';
 import {byteSizeRangeSchema} from '../utils/bytes.js';
 
@@ -32,7 +35,7 @@ const maxNameLengthSchema = zod
   .min(1)
   .optional()
   .describe(
-    `Maximum length of names before truncation. Defaults to ${MAX_NAME_LENGTH}.`,
+    `Maximum length of names before truncation. Defaults to ${HEAP_SNAPSHOT_MAX_NAME_LENGTH}.`,
   );
 
 const DEFAULT_HEAP_SNAPSHOT_PAGE_SIZE = 50;
@@ -512,6 +515,14 @@ export const getHeapSnapshotDuplicateStrings: BrowserlessToolFactory =
       filePath: zod
         .string()
         .describe('A path to a .heapsnapshot file to read.'),
+      maxNodeIds: zod
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe(
+          `Maximum node IDs per group. Defaults to ${DEFAULT_MAX_NODE_IDS}. Set to the group count to include all IDs.`,
+        ),
       pageIdx: pageIdxSchema,
       pageSize: pageSizeSchema,
       maxNameLength: maxNameLengthSchema,
@@ -525,6 +536,7 @@ export const getHeapSnapshotDuplicateStrings: BrowserlessToolFactory =
         pageIdx: request.params.pageIdx,
         pageSize: request.params.pageSize,
         maxNameLength: request.params.maxNameLength,
+        maxNodeIds: request.params.maxNodeIds,
       });
     },
   }));
@@ -581,12 +593,14 @@ export const queryHeapSnapshotObjects: BrowserlessToolFactory =
       className: zod
         .string()
         .optional()
-        .describe('Optional regex or text matching object class name.'),
+        .describe(
+          'Optional case-insensitive regex matching object class name. Escape special characters to match them literally.',
+        ),
       propertyName: zod
         .string()
         .optional()
         .describe(
-          'Optional property name filter for outgoing reference edges.',
+          'Optional case-insensitive regex matching property names of outgoing reference edges. Escape special characters to match them literally.',
         ),
       nodeType: zod
         .string()

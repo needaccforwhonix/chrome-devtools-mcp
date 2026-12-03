@@ -11,12 +11,12 @@ interface Entry {
   priority: Priority;
   running: boolean;
   resolve: () => void;
-  reject: (error: Error) => void;
+  reject: (reason: unknown) => void;
 }
 
 /** The runner methods a queue uses. Not part of the public API. */
 interface QueueHooks {
-  scheduleTask(queue: TaskQueue): Promise<Disposable>;
+  scheduleTask(queue: TaskQueue, signal?: AbortSignal): Promise<Disposable>;
   cancel(queue: TaskQueue, reason: Error): void;
 }
 
@@ -39,13 +39,14 @@ export class TaskQueue {
    * Schedules a task on this queue. Resolves when no earlier task on a
    * related queue runs, with a guard that holds the queue until it is
    * disposed. Rejects when the queue is disposed while the task waits. A
-   * second dispose of the guard throws.
+   * second dispose of the guard throws. Cancellation rejects a waiting task
+   * with the signal's reason; after acquisition, the caller owns the guard.
    */
-  async scheduleTask(): Promise<Disposable> {
+  async scheduleTask(signal?: AbortSignal): Promise<Disposable> {
     if (this.#disposed) {
       throw this.#disposed;
     }
-    return await this.#hooks.scheduleTask(this);
+    return await this.#hooks.scheduleTask(this, signal);
   }
 
   /**
@@ -78,14 +79,15 @@ export class TaskQueue {
 
 /**
  * Runs every task of the server from one ordered list. Each task names the
- * queue it runs on. A task starts when every earlier task on a related queue
- * has finished. Waiting tasks count, so a waiting task blocks later related
- * tasks and no task starves. `pause()` enters the list ahead of waiting tasks
- * and relates to every queue.
+ * queue it runs on. A task starts when every earlier task and every running
+ * task (at any list position) on a related queue has finished. Waiting tasks
+ * count, so a waiting task blocks later related tasks and no task starves.
+ * `pause()` enters the list ahead of waiting tasks and relates to every queue.
  */
 export class TaskRunner {
   readonly #hooks: QueueHooks = {
-    scheduleTask: queue => this.#scheduleTask(queue),
+    scheduleTask: (queue, signal) =>
+      this.#scheduleTask(queue, 'normal', signal),
     cancel: (queue, reason) => this.#cancel(queue, reason),
   };
   readonly #root = new TaskQueue(this.#hooks, undefined);
@@ -103,34 +105,54 @@ export class TaskRunner {
   /**
    * Stops new tasks on every queue. The pause goes ahead of waiting tasks and
    * resolves when every running task has finished. Disposing the guard
-   * resumes the runner.
+   * resumes the runner. Cancellation rejects a waiting pause with the signal's
+   * reason; after acquisition, the caller owns the guard.
    */
-  async pause(): Promise<Disposable> {
-    return await this.#scheduleTask(this.#root, 'high');
+  async pause(signal?: AbortSignal): Promise<Disposable> {
+    return await this.#scheduleTask(this.#root, 'high', signal);
   }
 
   async #scheduleTask(
     queue: TaskQueue,
     priority: Priority = 'normal',
+    signal?: AbortSignal,
   ): Promise<Disposable> {
-    const {guard, started} = this.#enter(queue, priority);
-    await started;
-    return guard;
+    signal?.throwIfAborted();
+    const {entry, started} = this.#enter(queue, priority);
+    const onAbort = (): void => {
+      this.#cancelEntry(entry, signal?.reason);
+    };
+    signal?.addEventListener('abort', onAbort, {once: true});
+    try {
+      await started;
+      return {
+        [Symbol.dispose]: () => this.#leave(entry),
+      };
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
   }
 
   #cancel(queue: TaskQueue, reason: Error): void {
     for (const entry of [...this.#entries]) {
-      if (entry.queue === queue && !entry.running) {
-        this.#leave(entry);
-        entry.reject(reason);
+      if (entry.queue === queue) {
+        this.#cancelEntry(entry, reason);
       }
     }
+  }
+
+  #cancelEntry(entry: Entry, reason: unknown): void {
+    if (entry.running || !this.#entries.includes(entry)) {
+      return;
+    }
+    this.#leave(entry);
+    entry.reject(reason);
   }
 
   #enter(
     queue: TaskQueue,
     priority: Priority,
-  ): {guard: Disposable; started: Promise<void>} {
+  ): {entry: Entry; started: Promise<void>} {
     const {promise, resolve, reject} = Promise.withResolvers<void>();
     const entry: Entry = {queue, priority, running: false, resolve, reject};
     // A high-priority entry goes before the first waiting normal entry.
@@ -142,11 +164,7 @@ export class TaskRunner {
     this.#schedule();
     return {
       started: promise,
-      guard: {
-        [Symbol.dispose]: () => {
-          this.#leave(entry);
-        },
-      },
+      entry,
     };
   }
 
@@ -164,9 +182,11 @@ export class TaskRunner {
       if (entry.running) {
         continue;
       }
-      const blocked = this.#entries
-        .slice(0, index)
-        .some(earlier => earlier.queue.isRelatedTo(entry.queue));
+      const blocked = this.#entries.some(
+        (other, otherIndex) =>
+          (otherIndex < index || other.running) &&
+          other.queue.isRelatedTo(entry.queue),
+      );
       if (!blocked) {
         entry.running = true;
         entry.resolve();

@@ -40,35 +40,24 @@ describe('WatchdogClient', () => {
         parentPid: 100,
         appVersion: '1.2.3',
         osType: OsType.OS_TYPE_MACOS,
+        sessionId: 'session-1',
+        clearcutEndpoint: 'http://127.0.0.1:1234',
       },
       {spawn: spawnStub},
     );
 
-    assert.ok(spawnStub.calledOnce, 'Expected `spawn` to be called');
-    const args = spawnStub.firstCall.args;
-    const cmdArgs = args[1];
-
-    assert.match(
-      cmdArgs[0],
-      /watchdog[/\\]main\.js$/,
-      'First argument should be path to watchdog/main.js',
-    );
-    assert.ok(
-      cmdArgs.includes('--parent-pid=100'),
-      'Arguments should include parent PID',
-    );
-    assert.ok(
-      cmdArgs.includes('--app-version=1.2.3'),
-      'Arguments should include app version',
-    );
-    assert.ok(
-      cmdArgs.includes('--os-type=2'),
-      'Arguments should include OS type',
-    );
-    assert.strictEqual(
-      spawnStub.firstCall.args[2].detached,
-      true,
-      'Process should be spawned as detached',
+    sinon.assert.calledOnceWithExactly(
+      spawnStub,
+      process.execPath,
+      [
+        sinon.match(/watchdog[/\\]main\.js$/),
+        '--parent-pid=100',
+        '--app-version=1.2.3',
+        '--os-type=2',
+        '--session-id=session-1',
+        '--clearcut-endpoint=http://127.0.0.1:1234',
+      ],
+      {stdio: ['pipe', 'ignore', 'ignore'], detached: true},
     );
   });
 
@@ -78,6 +67,8 @@ describe('WatchdogClient', () => {
         parentPid: 100,
         appVersion: '1.0.0',
         osType: OsType.OS_TYPE_LINUX,
+        sessionId: 'session-1',
+        clearcutEndpoint: 'http://127.0.0.1:1234',
         logFile: '/tmp/test.log',
       },
       {spawn: spawnStub},
@@ -96,6 +87,8 @@ describe('WatchdogClient', () => {
         parentPid: 100,
         appVersion: '1.0.0',
         osType: OsType.OS_TYPE_LINUX,
+        sessionId: 'session-1',
+        clearcutEndpoint: 'http://127.0.0.1:1234',
       },
       {spawn: spawnStub},
     );
@@ -122,6 +115,8 @@ describe('WatchdogClient', () => {
         parentPid: 100,
         appVersion: '1.0.0',
         osType: OsType.OS_TYPE_LINUX,
+        sessionId: 'session-1',
+        clearcutEndpoint: 'http://127.0.0.1:1234',
       },
       {spawn: spawnStub},
     );
@@ -131,5 +126,44 @@ describe('WatchdogClient', () => {
     assert.doesNotThrow(() => {
       client.send({type: WatchdogMessageType.LOG_EVENT, payload: {}});
     }, 'Client should catch and ignore write errors');
+  });
+
+  it('handles async stdin errors without crashing', async () => {
+    let writes = 0;
+    const stdin = new Writable({
+      write(_chunk, _encoding, callback) {
+        writes++;
+        setImmediate(() => {
+          const error: NodeJS.ErrnoException = new Error('write EPIPE');
+          error.code = 'EPIPE';
+          callback(error);
+        });
+      },
+    });
+    Object.defineProperty(mockChildProcess, 'stdin', {
+      value: stdin,
+      writable: true,
+    });
+
+    const client = new WatchdogClient(
+      {
+        parentPid: 100,
+        appVersion: '1.0.0',
+        osType: OsType.OS_TYPE_LINUX,
+        sessionId: 'session-1',
+        clearcutEndpoint: 'http://127.0.0.1:1234',
+      },
+      {spawn: spawnStub},
+    );
+
+    const closed = new Promise<void>(resolve => {
+      stdin.once('close', resolve);
+    });
+    client.send({type: WatchdogMessageType.LOG_EVENT, payload: {}});
+    await closed;
+
+    assert.strictEqual(stdin.destroyed, true);
+    client.send({type: WatchdogMessageType.LOG_EVENT, payload: {}});
+    assert.strictEqual(writes, 1);
   });
 });

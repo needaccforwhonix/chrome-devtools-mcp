@@ -10,8 +10,9 @@ import type {
   Protocol,
   CdpPage,
   Dialog,
-  PredefinedNetworkConditions,
-} from '../third_party/index.js';
+  Frame,
+} from '../third_party/browser.js';
+import type {PredefinedNetworkConditions} from '../third_party/index.js';
 import {logger} from './logger.js';
 
 export type DialogAction = 'accept' | 'dismiss' | string;
@@ -29,6 +30,7 @@ export class WaitForHelper {
   /** Track all dialogs as they pause the renderer. */
   #dialogDetected = false;
   #initialUrl: string;
+  #loadedNewDocument = false;
   #openedPages = new Set<Target>();
 
   constructor(
@@ -147,7 +149,7 @@ export class WaitForHelper {
         actionToTake = options?.handleDialog;
       }
 
-      if (actionToTake) {
+      if (actionToTake !== undefined) {
         this.#dialogHandled = true;
         if (actionToTake === 'dismiss') {
           void dialog.dismiss();
@@ -175,6 +177,20 @@ export class WaitForHelper {
     this.#publicPage.on('popup', popupHandler);
     this.#abortController.signal.addEventListener('abort', () => {
       this.#publicPage.off('popup', popupHandler);
+    });
+
+    // Puppeteer reports each new document the main frame commits, a reload or
+    // a back/forward cache restore included, with `framenavigatednewdocument`,
+    // and keeps same-document navigations in `framenavigatedsamedocument`. A
+    // subframe loading a new document must not count as a page navigation.
+    const newDocumentHandler = (frame: Frame): void => {
+      if (!frame.parentFrame()) {
+        this.#loadedNewDocument = true;
+      }
+    };
+    this.#publicPage.on('framenavigatednewdocument', newDocumentHandler);
+    this.#abortController.signal.addEventListener('abort', () => {
+      this.#publicPage.off('framenavigatednewdocument', newDocumentHandler);
     });
 
     // A scoped AbortController used to clean up navigation probe listeners.
@@ -302,8 +318,11 @@ export class WaitForHelper {
   #getResult(): WaitForEventsResult {
     const urlAfterAction = this.#page.url();
     return {
-      ...(urlAfterAction !== this.#initialUrl
-        ? {navigatedToUrl: urlAfterAction}
+      ...(urlAfterAction !== this.#initialUrl || this.#loadedNewDocument
+        ? {
+            navigatedToUrl: urlAfterAction,
+            sameDocument: !this.#loadedNewDocument,
+          }
         : {}),
       dialogHandled: this.#dialogHandled,
       ...(this.#openedPages.size ? {openedPages: this.#openedPages} : {}),
@@ -317,6 +336,11 @@ export interface WaitForEventsResult {
    * occurred.
    */
   navigatedToUrl?: string;
+  /**
+   * Whether that navigation stayed within the same document (History API or
+   * fragment), so the page did not load a new document.
+   */
+  sameDocument?: boolean;
   /**
    * Whether a dialog was automatically handled during the action.
    */

@@ -30,6 +30,9 @@ export function flushLogs(
   logFile: fs.WriteStream,
   timeoutMs = 2000,
 ): Promise<void> {
+  if (logFileStream === logFile) {
+    logFileStream = undefined;
+  }
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(reject, timeoutMs);
     logFile.end(() => {
@@ -37,6 +40,21 @@ export function flushLogs(
       resolve();
     });
   });
+}
+
+/**
+ * Removes terminal control sequences from untrusted text before it reaches a
+ * TTY. Strips CSI sequences (ESC [ ... final-byte), OSC sequences (ESC ] ...
+ * terminated by BEL or ST, with payloads), and any remaining C0/C1 controls
+ * except \n. An unterminated OSC affects only its own line. Used for output
+ * lines that interpolate tool-response text, which may contain
+ * page-controlled strings.
+ */
+export function stripTerminalEscapes(value: string): string {
+  return value
+    .replace(/\x1b\[[\x30-\x3f\x20-\x2f]*[\x40-\x7e]/g, '')
+    .replace(/\x1b\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)/g, '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
 }
 
 /**
@@ -71,6 +89,14 @@ export function redactUrlForLogging(value: string): string {
   }
 }
 
+function redactHeadersForLogging(
+  headers: Record<string, unknown>,
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.keys(headers).map(name => [name, '[REDACTED]']),
+  );
+}
+
 /**
  * Return a redacted copy of the Puppeteer connection options for logging.
  * Keep the actual headers and connection URLs intact for Puppeteer.
@@ -78,6 +104,9 @@ export function redactUrlForLogging(value: string): string {
 export function redactConnectOptionsForLogging<
   T extends {
     headers?: Record<string, string>;
+    wsOptions?: {
+      headers?: Record<string, unknown>;
+    };
     browserWSEndpoint?: string;
     browserURL?: string;
   },
@@ -85,10 +114,14 @@ export function redactConnectOptionsForLogging<
   return {
     ...options,
     ...(options.headers
+      ? {headers: redactHeadersForLogging(options.headers)}
+      : {}),
+    ...(options.wsOptions?.headers
       ? {
-          headers: Object.fromEntries(
-            Object.keys(options.headers).map(name => [name, '[REDACTED]']),
-          ),
+          wsOptions: {
+            ...options.wsOptions,
+            headers: redactHeadersForLogging(options.wsOptions.headers),
+          },
         }
       : {}),
     ...(options.browserWSEndpoint

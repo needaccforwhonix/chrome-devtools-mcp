@@ -9,9 +9,16 @@ import {describe, it, after, before} from 'node:test';
 
 import sinon from 'sinon';
 
-import {HeapSnapshotManager} from '../../src/processors/HeapSnapshotManager.js';
+import {
+  isEdgeLike,
+  isNodeLike,
+} from '../../src/formatters/HeapSnapshotFormatter.js';
+import {
+  HeapSnapshot,
+  HeapSnapshotManager,
+} from '../../src/processors/HeapSnapshotManager.js';
 import {TaskRunner} from '../../src/utils/TaskRunner.js';
-import {DevTools} from '../../src/third_party/index.js';
+import {DevTools} from '../../src/third_party/browser.js';
 
 describe('HeapSnapshotManager', () => {
   it('rejects when a file without .heapsnapshot or .heaptimeline extension is passed', async () => {
@@ -21,6 +28,132 @@ describe('HeapSnapshotManager', () => {
       manager.getSnapshot('tests/fixtures/snapshot_diffs.js'),
       /must have a \.heapsnapshot or \.heaptimeline extension/,
     );
+  });
+
+  for (const parameter of ['className', 'propertyName']) {
+    it(`reports invalid ${parameter} regular expressions before loading a snapshot`, async () => {
+      const manager = new HeapSnapshotManager(new TaskRunner());
+      const getSnapshot = sinon.stub(manager, 'getSnapshot');
+      try {
+        for (const pattern of ['(', '[']) {
+          await assert.rejects(
+            manager.queryObjects('tests/fixtures/example.heapsnapshot', {
+              [parameter]: pattern,
+            }),
+            new RegExp(
+              `Invalid ${parameter} regular expression:.*Escape special characters to match them literally`,
+            ),
+          );
+        }
+        sinon.assert.notCalled(getSnapshot);
+      } finally {
+        manager.dispose();
+      }
+    });
+  }
+
+  it('forwards compiled filters without mutating the query options', async () => {
+    const manager = new HeapSnapshotManager(new TaskRunner());
+    const snapshot = sinon.createStubInstance(HeapSnapshot);
+    const proxy = sinon.createStubInstance(
+      DevTools.HeapSnapshotModel.HeapSnapshotProxy.HeapSnapshotProxy,
+    );
+    const provider = sinon.createStubInstance(
+      DevTools.HeapSnapshotModel.HeapSnapshotProxy.HeapSnapshotProviderProxy,
+    );
+    snapshot.proxy = proxy;
+    sinon.stub(manager, 'getSnapshot').resolves(snapshot);
+    proxy.queryObjects.returns(provider);
+    const options = {className: 'array|object', propertyName: 'length'};
+    try {
+      await manager.queryObjects(
+        'tests/fixtures/example.heapsnapshot',
+        options,
+      );
+      sinon.assert.calledOnceWithExactly(proxy.queryObjects, {
+        className: /array|object/i,
+        propertyName: /length/i,
+      });
+      assert.deepStrictEqual(options, {
+        className: 'array|object',
+        propertyName: 'length',
+      });
+      const className = /Array/g;
+      const propertyName = /length/y;
+      await manager.queryObjects('tests/fixtures/example.heapsnapshot', {
+        className,
+        propertyName,
+      });
+      sinon.assert.calledWithExactly(proxy.queryObjects.secondCall, {
+        className: sinon.match.same(className),
+        propertyName: sinon.match.same(propertyName),
+      });
+      await manager.queryObjects('tests/fixtures/example.heapsnapshot', {
+        className: '',
+        propertyName: '',
+      });
+      sinon.assert.calledWithExactly(proxy.queryObjects.thirdCall, {
+        className: '',
+        propertyName: '',
+      });
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('queries with compiled className and propertyName filters across the worker boundary', async () => {
+    const manager = new HeapSnapshotManager(new TaskRunner());
+    try {
+      const filePath = 'tests/fixtures/example.heapsnapshot';
+      const matchingObjects = await manager.queryObjects(filePath, {
+        className: 'Array|Object',
+      });
+      const matchingLiteral = await manager.queryObjects(filePath, {
+        className: '\\(',
+      });
+
+      assert.ok(matchingObjects.items.length > 0);
+      assert.ok(matchingLiteral.items.length > 0);
+      for (const node of matchingObjects.items) {
+        assert.match(node.name, /Array|Object/i);
+      }
+      for (const node of matchingLiteral.items) {
+        assert.ok(node.name.includes('('));
+      }
+
+      const matchingLowercase = await manager.queryObjects(filePath, {
+        className: 'array|object',
+      });
+      assert.deepStrictEqual(matchingLowercase, matchingObjects);
+      const matchingProperty = await manager.queryObjects(filePath, {
+        className: 'array|object',
+        propertyName: 'LENGTH',
+      });
+      assert.ok(matchingProperty.items.length > 0);
+      assert.deepStrictEqual(
+        await manager.queryObjects(filePath, {
+          className: 'array|object',
+          propertyName: 'length',
+        }),
+        matchingProperty,
+      );
+      const missingProperty = await manager.queryObjects(filePath, {
+        className: 'array|object',
+        propertyName: '^__missing_property__$',
+      });
+      assert.deepStrictEqual(missingProperty.items, []);
+      for (const node of matchingProperty.items) {
+        assert.match(node.name, /Array|Object/i);
+      }
+      const unfiltered = await manager.queryObjects(filePath, {});
+      const emptyFilters = await manager.queryObjects(filePath, {
+        className: '',
+        propertyName: '',
+      });
+      assert.deepStrictEqual(emptyFilters, unfiltered);
+    } finally {
+      manager.dispose();
+    }
   });
 
   it('disposes the worker when snapshot loading fails', async () => {
@@ -114,6 +247,94 @@ describe('HeapSnapshotManager', () => {
 
     after(() => {
       manager.dispose();
+    });
+
+    it('applies the requested sortBy when querying objects', async () => {
+      const byId = await manager.queryObjects(filePath, {sortBy: 'id'});
+      const ids = byId.items.filter(isNodeLike).map(node => node.id);
+      assert.ok(ids.length > 2);
+      for (let i = 1; i < ids.length; i++) {
+        assert.ok(
+          ids[i - 1] < ids[i],
+          `${ids[i - 1]} should precede ${ids[i]}`,
+        );
+      }
+
+      const bySelfSize = await manager.queryObjects(filePath, {
+        sortBy: 'selfSize',
+      });
+      const selfSizes = bySelfSize.items
+        .filter(isNodeLike)
+        .map(node => node.selfSize);
+      for (let i = 1; i < selfSizes.length; i++) {
+        assert.ok(
+          selfSizes[i - 1] >= selfSizes[i],
+          `${selfSizes[i - 1]} should precede ${selfSizes[i]}`,
+        );
+      }
+      const byRetainedSize = await manager.queryObjects(filePath, {
+        sortBy: 'retainedSize',
+      });
+      assert.notDeepStrictEqual(bySelfSize.items, byRetainedSize.items);
+    });
+
+    it('uses retainedSize descending when sortBy is omitted', async () => {
+      const byDefault = await manager.queryObjects(filePath, {});
+      const byRetainedSize = await manager.queryObjects(filePath, {
+        sortBy: 'retainedSize',
+      });
+      assert.deepStrictEqual(byDefault, byRetainedSize);
+      const retainedSizes = byDefault.items
+        .filter(isNodeLike)
+        .map(node => node.retainedSize);
+      assert.ok(retainedSizes.length > 2);
+      for (let i = 1; i < retainedSizes.length; i++) {
+        assert.ok(retainedSizes[i - 1] >= retainedSizes[i]);
+      }
+    });
+
+    it('applies sortBy to edges', async () => {
+      const {aggregates} = await manager.getAggregates(filePath);
+      const arrayAggregate = aggregates.find(a => a.className === 'Array');
+      assert.ok(arrayAggregate);
+      const nodes = await manager.getNodesById(filePath, arrayAggregate.id);
+      const node = nodes.items[0];
+      assert.ok(isNodeLike(node));
+      const byRetainedSize = await manager.getEdges(filePath, node.id, {
+        sortBy: 'retainedSize',
+        excludePrimitives: true,
+      });
+      const bySelfSize = await manager.getEdges(filePath, node.id, {
+        sortBy: 'selfSize',
+        excludePrimitives: true,
+      });
+      assert.ok(bySelfSize.items.length > 1);
+      assert.notDeepStrictEqual(bySelfSize.items, byRetainedSize.items);
+      const selfSizes = bySelfSize.items
+        .filter(isEdgeLike)
+        .map(edge => edge.node.selfSize);
+      for (let i = 1; i < selfSizes.length; i++) {
+        assert.ok(
+          selfSizes[i - 1] >= selfSizes[i],
+          `${selfSizes[i - 1]} should precede ${selfSizes[i]}`,
+        );
+      }
+    });
+
+    it('sorts getNodesById results by descending retainedSize', async () => {
+      const {aggregates} = await manager.getAggregates(filePath);
+      const arrayAggregate = aggregates.find(a => a.className === 'Array');
+      assert.ok(arrayAggregate);
+
+      const range = await manager.getNodesById(filePath, arrayAggregate.id);
+      const nodes = range.items.filter(isNodeLike);
+      assert.ok(nodes.length > 1);
+      for (let i = 1; i < nodes.length; i++) {
+        assert.ok(
+          nodes[i - 1].retainedSize >= nodes[i].retainedSize,
+          `${nodes[i - 1].retainedSize} should precede ${nodes[i].retainedSize}`,
+        );
+      }
     });
 
     it('throws when getNodesById is called with a non-existent class ID', async () => {

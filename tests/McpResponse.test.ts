@@ -12,10 +12,12 @@ import {after, describe, it} from 'node:test';
 import sinon from 'sinon';
 
 import type {ParsedArguments} from '../src/config/mcp-options.js';
+import type {TargetUniverse} from '../src/devtools/DevtoolsUtils.js';
+import {ConsoleFormatter} from '../src/formatters/ConsoleFormatter.js';
 import type {McpContext} from '../src/McpContext.js';
 import {McpResponse} from '../src/McpResponse.js';
 import {TextSnapshot} from '../src/TextSnapshot.js';
-import {DevTools, type Extension} from '../src/third_party/index.js';
+import {DevTools} from '../src/third_party/browser.js';
 import type {TextSnapshotNode} from '../src/types.js';
 import {parseByteSizeRange} from '../src/utils/bytes.js';
 import {
@@ -37,6 +39,7 @@ import {
   createHandlerMocks,
   createMockConsoleMessage,
   createMockHeapSnapshotAggregate,
+  createMockCDPSession,
   createMockCSSMatchedStyles,
   createMockCSSProperty,
   createMockCSSStyleDeclaration,
@@ -46,6 +49,7 @@ import {
   createMockContextAnalysisResult,
   createMockDetailedClassDiff,
   createMockDiffObject,
+  createMockExtension,
   createMockHeapSnapshotDiff,
   createMockHeapSnapshotEdge,
   createMockHeapSnapshotNode,
@@ -162,6 +166,46 @@ describe('McpResponse', () => {
           selected: false,
         },
       ],
+    });
+  });
+
+  it('reports a same-document navigation by the attached action', async () => {
+    const response = new McpResponse(createMockServerConfig());
+    response.attachWaitForResult({
+      navigatedToUrl: 'https://example.com/#top',
+      sameDocument: true,
+    });
+
+    const result = await response.handle(createMockMcpContext());
+
+    assert.ok(
+      getTextContent(result.content[0]).includes(
+        'Page navigated to https://example.com/#top within the same document.',
+      ),
+    );
+    assert.deepStrictEqual(result.structuredContent, {
+      navigatedToUrl: 'https://example.com/#top',
+      sameDocument: true,
+    });
+  });
+
+  it('reports a page load by the attached action', async () => {
+    const response = new McpResponse(createMockServerConfig());
+    response.attachWaitForResult({
+      navigatedToUrl: 'https://example.com/next',
+      sameDocument: false,
+    });
+
+    const result = await response.handle(createMockMcpContext());
+
+    assert.ok(
+      getTextContent(result.content[0]).includes(
+        'Page navigated to https://example.com/next.',
+      ),
+    );
+    assert.deepStrictEqual(result.structuredContent, {
+      navigatedToUrl: 'https://example.com/next',
+      sameDocument: false,
     });
   });
 
@@ -290,6 +334,21 @@ describe('McpResponse', () => {
     });
     const content = await readFile(filePath, 'utf-8');
     t.assert.snapshot(stabilizeResponseOutput(content));
+  });
+
+  it('forwards the snapshot selector and verbosity to TextSnapshot.create', async () => {
+    const page = createMockMcpPage();
+    const response = new McpResponse(createMockServerConfig());
+    response.setPage(page);
+    response.includeSnapshot({selector: '#component', verbose: true});
+    const error = new Error('snapshot failed');
+    const create = sinon.stub(TextSnapshot, 'create').rejects(error);
+    await assert.rejects(response.handle(createMockMcpContext()), error);
+    sinon.assert.calledOnceWithExactly(create, page, {
+      selector: '#component',
+      verbose: true,
+      devtoolsData: undefined,
+    });
   });
 
   it('preserves mapping ids across multiple snapshots', async () => {
@@ -676,6 +735,293 @@ describe('McpResponse', () => {
     });
   });
 
+  describe('console errors of a handed over page', () => {
+    const heading = '## Console errors during this call';
+
+    function createHandedOverPage(
+      messages: Array<ReturnType<typeof createMockConsoleMessage>>,
+      universe?: TargetUniverse,
+    ) {
+      const page = createMockMcpPage();
+      page.getConsoleDataAfter.returns(messages);
+      sinon.stub(page, 'devtoolsUniverse').get(() => universe);
+      return {
+        page,
+        context: createMockMcpContext({selectedPage: page}),
+        response: new McpResponse(createMockServerConfig()),
+      };
+    }
+
+    function createErrors(...texts: string[]) {
+      return texts.map(text => createMockConsoleMessage({type: 'error', text}));
+    }
+
+    it('lists the errors after the message id read at the hand-over', async () => {
+      const {page, context, response} = createHandedOverPage([
+        createMockConsoleMessage({type: 'warn', text: 'warned after'}),
+        ...createErrors('logged after'),
+      ]);
+      page.getLatestConsoleMessageId.returns(7);
+      response.includeConsoleErrorsFrom(page);
+      page.getLatestConsoleMessageId.returns(9);
+
+      const {content} = await response.handle(context);
+
+      sinon.assert.calledOnceWithExactly(page.getConsoleDataAfter, 7);
+      const text = getTextContent(content[0]);
+      assert.ok(text.includes(heading));
+      assert.ok(text.includes('logged after'));
+      assert.ok(!text.includes('warned after'));
+    });
+
+    it('lists the first errors and points to the rest', async () => {
+      const {page, context, response} = createHandedOverPage(
+        createErrors(
+          ...Array.from(
+            {length: 12},
+            (_, i) => `error ${String(i).padStart(2, '0')}`,
+          ),
+        ),
+      );
+      response.includeConsoleErrorsFrom(page);
+
+      const {content} = await response.handle(context);
+
+      const text = getTextContent(content[0]);
+      assert.ok(text.includes('error 09'));
+      assert.ok(!text.includes('error 10'));
+      assert.ok(text.includes('2 more not shown.'));
+    });
+
+    it('lists ten errors without a pointer to the rest', async () => {
+      const {page, context, response} = createHandedOverPage(
+        createErrors(...Array.from({length: 10}, (_, i) => `error ${i}`)),
+      );
+      response.includeConsoleErrorsFrom(page);
+
+      const {content} = await response.handle(context);
+
+      const text = getTextContent(content[0]);
+      assert.ok(text.includes('error 9'));
+      assert.ok(!text.includes('more not shown'));
+    });
+
+    it('counts a repeated error once toward the cap', async () => {
+      const {page, context, response} = createHandedOverPage(
+        createErrors(...Array.from({length: 12}, () => 'thrown in a loop')),
+      );
+      response.includeConsoleErrorsFrom(page);
+
+      const {content, structuredContent} = await response.handle(context);
+
+      assert.ok('consoleErrors' in structuredContent);
+      assert.ok(Array.isArray(structuredContent.consoleErrors));
+      assert.strictEqual(structuredContent.consoleErrors.length, 1);
+      assert.ok(!getTextContent(content[0]).includes('more not shown'));
+    });
+
+    it('leaves the section out when there are none', async () => {
+      const {page, context, response} = createHandedOverPage([]);
+      response.includeConsoleErrorsFrom(page);
+
+      const {content} = await response.handle(context);
+
+      assert.ok(!getTextContent(content[0]).includes(heading));
+    });
+
+    it('lists the errors next to the error of a tool that threw', async () => {
+      const {page, context, response} = createHandedOverPage(
+        createErrors('thrown in a timer'),
+      );
+      response.includeConsoleErrorsFrom(page);
+      response.setError(new Error('thrown by the function'));
+
+      const {content} = await response.handle(context);
+
+      const text = getTextContent(content[0]);
+      assert.ok(text.includes('thrown by the function'));
+      assert.ok(text.includes(heading));
+      assert.ok(text.includes('thrown in a timer'));
+    });
+
+    it('formats the errors with the DevTools universe of the handed over page', async () => {
+      const universe: TargetUniverse = {
+        universe: sinon.createStubInstance(
+          DevTools.Foundation.Universe.Universe,
+        ),
+        target: sinon.createStubInstance(DevTools.Target),
+        session: createMockCDPSession(),
+      };
+      const [message] = createErrors('logged after');
+      const {page, context, response} = createHandedOverPage(
+        [message],
+        universe,
+      );
+      const formatter = await ConsoleFormatter.from(message, {
+        id: -1,
+        fetchDetailedData: false,
+      });
+      const from = sinon.stub(ConsoleFormatter, 'from').resolves(formatter);
+      response.includeConsoleErrorsFrom(page);
+
+      await response.handle(context);
+
+      sinon.assert.calledOnceWithExactly(from, message, {
+        id: -1,
+        fetchDetailedData: false,
+        fetchStackTrace: undefined,
+        devTools: universe,
+      });
+    });
+
+    it('keeps the listing of a tool that lists console messages', async () => {
+      const messages = createErrors('logged after');
+      const {page, context, response} = createHandedOverPage(messages);
+      page.getConsoleData.returns(messages);
+      response.setPage(page);
+      response.setIncludeConsoleData(true);
+      response.includeConsoleErrorsFrom(page);
+
+      const {content} = await response.handle(context);
+
+      sinon.assert.notCalled(page.getConsoleDataAfter);
+      const text = getTextContent(content[0]);
+      assert.ok(text.includes('## Console messages'));
+      assert.ok(!text.includes(heading));
+    });
+
+    it('leaves the errors out next to a single attached message', async () => {
+      const {page, context, response} = createHandedOverPage(
+        createErrors('logged after'),
+      );
+      const [attached] = createErrors('logged before');
+      page.getConsoleMessageById.returns(attached);
+      response.setPage(page);
+      response.attachConsoleMessage(1);
+      response.includeConsoleErrorsFrom(page);
+
+      const {content} = await response.handle(context);
+
+      sinon.assert.notCalled(page.getConsoleDataAfter);
+      const text = getTextContent(content[0]);
+      assert.ok(text.includes('logged before'));
+      assert.ok(!text.includes(heading));
+    });
+
+    it('keeps the pagination of the list the tool asked for', async () => {
+      const {page, context, response} = createHandedOverPage(
+        createErrors('logged after'),
+      );
+      page.getNetworkRequests.returns([
+        getMockRequest({stableId: 1}),
+        getMockRequest({stableId: 2}),
+      ]);
+      response.setPage(page);
+      response.setIncludeNetworkRequests(true, {pageSize: 1});
+      response.includeConsoleErrorsFrom(page);
+
+      const {content, structuredContent} = await response.handle(context);
+
+      assert.ok(getTextContent(content[0]).includes('logged after'));
+      assert.ok('consoleErrors' in structuredContent);
+      assert.ok(Array.isArray(structuredContent.consoleErrors));
+      assert.strictEqual(structuredContent.consoleErrors.length, 1);
+      assert.ok('pagination' in structuredContent);
+      assert.deepStrictEqual(structuredContent.pagination, {
+        currentPage: 0,
+        totalPages: 2,
+        hasNextPage: true,
+        hasPreviousPage: false,
+        startIndex: 0,
+        endIndex: 1,
+        invalidPage: false,
+      });
+    });
+
+    it('leaves out the errors of a page closed meanwhile', async () => {
+      const {page, context, response} = createHandedOverPage(
+        createErrors('logged before closing'),
+      );
+      response.includeConsoleErrorsFrom(page);
+      page.isClosed.callsFake(() => true);
+
+      const {content} = await response.handle(context);
+
+      sinon.assert.notCalled(page.getConsoleDataAfter);
+      assert.ok(!getTextContent(content[0]).includes(heading));
+    });
+  });
+
+  it('reads an attached message from the service worker when serviceWorkerId is set', async () => {
+    const page = createMockMcpPage();
+    const context = createMockMcpContext({selectedPage: page});
+    const message = createMockConsoleMessage({
+      type: 'log',
+      text: 'logged by the service worker',
+    });
+    context.getServiceWorkerConsoleMessageById.returns(message);
+    const response = new McpResponse(createMockServerConfig());
+    response.setPage(page);
+    response.attachConsoleMessage(2, {serviceWorkerId: 'sw-1'});
+
+    const {content} = await response.handle(context);
+
+    sinon.assert.calledOnceWithExactly(
+      context.getServiceWorkerConsoleMessageById,
+      'sw-1',
+      2,
+    );
+    sinon.assert.notCalled(page.getConsoleMessageById);
+    assert.ok(
+      getTextContent(content[0]).includes('logged by the service worker'),
+    );
+  });
+
+  it('reads an attached network request from the service worker when serviceWorkerId is set', async () => {
+    const page = createMockMcpPage();
+    const context = createMockMcpContext({selectedPage: page});
+    context.getServiceWorkerNetworkRequestById.returns(
+      getMockRequest({url: 'https://sw.example/data.json', stableId: 3}),
+    );
+    const response = new McpResponse(createMockServerConfig());
+    response.setPage(page);
+    response.attachNetworkRequest(3, {serviceWorkerId: 'sw-1'});
+
+    const {content} = await response.handle(context);
+
+    sinon.assert.calledOnceWithExactly(
+      context.getServiceWorkerNetworkRequestById,
+      'sw-1',
+      3,
+    );
+    sinon.assert.notCalled(page.getNetworkRequestById);
+    assert.ok(
+      getTextContent(content[0]).includes('https://sw.example/data.json'),
+    );
+  });
+
+  it('lists network requests from the service worker when serviceWorkerId is set', async () => {
+    const page = createMockMcpPage();
+    const context = createMockMcpContext({selectedPage: page});
+    context.getServiceWorkerNetworkData.returns([
+      getMockRequest({url: 'https://sw.example/data.json', stableId: 1}),
+    ]);
+    const response = new McpResponse(createMockServerConfig());
+    response.setPage(page);
+    response.setIncludeNetworkRequests(true, {serviceWorkerId: 'sw-1'});
+
+    const {content} = await response.handle(context);
+
+    sinon.assert.calledOnceWithExactly(
+      context.getServiceWorkerNetworkData,
+      'sw-1',
+    );
+    sinon.assert.notCalled(page.getNetworkRequests);
+    assert.ok(
+      getTextContent(content[0]).includes('https://sw.example/data.json'),
+    );
+  });
+
   it("doesn't list the issue message if mapping returns null", async t => {
     await withMcpContext(async (response, context) => {
       const mockAggregatedIssue = getMockAggregatedIssue();
@@ -1049,48 +1395,69 @@ describe('McpResponse network pagination', () => {
 
 describe('extensions', () => {
   it('lists extensions', async t => {
-    await withMcpContext(async (response, context) => {
-      response.setListExtensions();
-      // Empty state testing
-      const emptyResult = await response.handle(context);
-      const emptyText = getTextContent(emptyResult.content[0]);
-      assert.ok(
-        emptyText.includes('No extensions installed.'),
-        'Should show message for ampty extensions',
-      );
+    const context = createMockMcpContext();
+    context.listExtensions.resolves(new Map());
 
-      response.resetResponseLineForTesting();
-      // Testing with extensions
-      context.listExtensions = async () =>
-        await Promise.resolve(
-          new Map<string, Extension>([
-            [
-              'id1',
-              {
-                id: 'id1',
-                name: 'Extension 1',
-                version: '1.0',
-                enabled: true,
-                path: '/path/to/ext1',
-              } as Extension,
-            ],
-            [
-              'id2',
-              {
-                id: 'id2',
-                name: 'Extension 2',
-                version: '2.0',
-                enabled: false,
-                path: '/path/to/ext2',
-              } as Extension,
-            ],
-          ]),
-        );
-      response.setListExtensions();
-      const {content, structuredContent} = await response.handle(context);
+    const emptyResponse = new McpResponse(createMockServerConfig());
+    emptyResponse.setListExtensions();
+    const emptyResult = await emptyResponse.handle(context);
+    const emptyText = getTextContent(emptyResult.content[0]);
+    assert.ok(
+      emptyText.includes('No unpacked extensions found.'),
+      'Should show message for empty extensions',
+    );
+    assert.deepStrictEqual(
+      JSON.parse(JSON.stringify(emptyResult.structuredContent)),
+      {extensions: []},
+    );
 
-      t.assert.snapshot(getTextContent(content[0]));
-      t.assert.snapshot(stabilizeStructuredContent(structuredContent));
+    context.listExtensions.resolves(
+      new Map([
+        [
+          'id1',
+          createMockExtension({
+            id: 'id1',
+            name: 'Extension 1',
+            version: '1.0',
+            enabled: true,
+            path: '/path/to/ext1',
+          }),
+        ],
+        [
+          'id2',
+          createMockExtension({
+            id: 'id2',
+            name: 'Extension 2',
+            version: '2.0',
+            enabled: false,
+            path: '/path/to/ext2',
+          }),
+        ],
+      ]),
+    );
+    const response = new McpResponse(createMockServerConfig());
+    response.setListExtensions();
+    const {content, structuredContent} = await response.handle(context);
+
+    t.assert.snapshot(getTextContent(content[0]));
+    t.assert.snapshot(stabilizeStructuredContent(structuredContent));
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(structuredContent)), {
+      extensions: [
+        {
+          id: 'id1',
+          name: 'Extension 1',
+          version: '1.0',
+          enabled: true,
+          path: '/path/to/ext1',
+        },
+        {
+          id: 'id2',
+          name: 'Extension 2',
+          version: '2.0',
+          enabled: false,
+          path: '/path/to/ext2',
+        },
+      ],
     });
   });
 });
@@ -1520,15 +1887,75 @@ describe('webmcp', () => {
           ),
         ),
       });
-      response.setIncludeCssStyles(mockStyles, {
-        uid: '1_1',
-        pageSize: 2,
-        pageIdx: 0,
-      });
+      response.setIncludeCssStyles(
+        {matchedStyles: mockStyles},
+        {
+          uid: '1_1',
+          pageSize: 2,
+          pageIdx: 0,
+        },
+      );
       const {content} = await response.handle(context);
       const text = getTextContent(content[0]);
       assert.ok(text.includes('Showing 1-2 of 5'));
     });
+  });
+
+  it('includes computed styles only on the first page of css styles', async () => {
+    const context = createMockMcpContext();
+    const mockStyles = createMockCSSMatchedStyles({
+      node: 'button#btn',
+      nodeStyles: Array.from({length: 4}, (_, idx) =>
+        createMockCSSStyleDeclaration(
+          [createMockCSSProperty('color', `color-${idx}`)],
+          {rule: createMockCSSStyleRule(`.rule-${idx}`)},
+        ),
+      ),
+    });
+    const computedStyles = new Map([
+      ['color', 'rgb(0, 0, 0)'],
+      ['display', 'inline-block'],
+      ['height', '32px'],
+      ['width', '80px'],
+    ]);
+    const styles = {matchedStyles: mockStyles, computedStyles};
+
+    const pageZeroResponse = new McpResponse(createMockServerConfig());
+    pageZeroResponse.setIncludeCssStyles(styles, {
+      uid: '1_1',
+      pageSize: 2,
+      pageIdx: 0,
+    });
+    const pageZeroResult = await pageZeroResponse.handle(context);
+    const pageZeroText = getTextContent(pageZeroResult.content[0]);
+    assert.ok(pageZeroText.includes('Showing 1-2 of 5 (Page 1 of 3).'));
+    assert.ok(pageZeroText.includes('Computed styles:'));
+    assert.ok(pageZeroText.includes('.rule-0'));
+    assert.ok(!pageZeroText.includes('.rule-1'));
+
+    const pageOneResponse = new McpResponse(createMockServerConfig());
+    pageOneResponse.setIncludeCssStyles(styles, {
+      uid: '1_1',
+      pageSize: 2,
+      pageIdx: 1,
+    });
+    const pageOneResult = await pageOneResponse.handle(context);
+    const pageOneText = getTextContent(pageOneResult.content[0]);
+    assert.ok(pageOneText.includes('Showing 3-4 of 5 (Page 2 of 3).'));
+    assert.ok(!pageOneText.includes('Computed styles:'));
+    assert.ok(pageOneText.includes('.rule-1'));
+    assert.ok(pageOneText.includes('.rule-2'));
+
+    const fallbackResponse = new McpResponse(createMockServerConfig());
+    fallbackResponse.setIncludeCssStyles(styles, {
+      uid: '1_1',
+      pageSize: 2,
+      pageIdx: 99,
+    });
+    const fallbackResult = await fallbackResponse.handle(context);
+    assert.ok(
+      getTextContent(fallbackResult.content[0]).includes('Computed styles:'),
+    );
   });
 });
 
@@ -1653,13 +2080,8 @@ describe('McpResponse heap snapshot formatting', () => {
     );
   });
 
-  it('sorts nodes descending by retainedSize and formats pagination summaries', async () => {
+  it('preserves provider order and formats pagination summaries', async () => {
     const response = new McpResponse(createMockServerConfig());
-    const nodeSmall = createMockHeapSnapshotNode({
-      id: 1,
-      name: 'SmallNode',
-      retainedSize: 100,
-    });
     const nodeLarge = createMockHeapSnapshotNode({
       id: 2,
       name: 'LargeNode',
@@ -1670,12 +2092,17 @@ describe('McpResponse heap snapshot formatting', () => {
       name: 'MediumNode',
       retainedSize: 200,
     });
+    const nodeSmall = createMockHeapSnapshotNode({
+      id: 1,
+      name: 'SmallNode',
+      retainedSize: 100,
+    });
 
     const itemsRange =
       new DevTools.HeapSnapshotModel.HeapSnapshotModel.ItemsRange(0, 3, 3, [
-        nodeSmall,
         nodeLarge,
         nodeMedium,
+        nodeSmall,
       ]);
 
     response.setHeapSnapshotNodes(itemsRange, {
@@ -1696,11 +2123,59 @@ describe('McpResponse heap snapshot formatting', () => {
     assert.notStrictEqual(mediumIndex, -1, 'MediumNode should be present');
     assert.ok(
       largeIndex < mediumIndex,
-      'LargeNode should precede MediumNode due to descending retainedSize sorting',
+      'LargeNode should precede MediumNode according to provider order',
     );
     assert.ok(
       !text.includes('SmallNode'),
       'SmallNode should be on page 1, not page 0',
+    );
+  });
+
+  it('preserves provider order in structured content and formatted text', async () => {
+    const response = new McpResponse(createMockServerConfig());
+    const nodes = [
+      createMockHeapSnapshotNode({
+        id: 1,
+        name: 'Id1',
+        selfSize: 10,
+        retainedSize: 900,
+      }),
+      createMockHeapSnapshotNode({
+        id: 2,
+        name: 'Id2',
+        selfSize: 900,
+        retainedSize: 100,
+      }),
+      createMockHeapSnapshotNode({
+        id: 3,
+        name: 'Id3',
+        selfSize: 100,
+        retainedSize: 500,
+      }),
+    ];
+    response.setHeapSnapshotNodes(
+      new DevTools.HeapSnapshotModel.HeapSnapshotModel.ItemsRange(
+        0,
+        3,
+        3,
+        nodes,
+      ),
+    );
+
+    const {content, structuredContent} = await response.handle(
+      createMockMcpContext(),
+    );
+
+    assert.deepStrictEqual(
+      Reflect.get(structuredContent, 'heapSnapshotNodes'),
+      nodes,
+    );
+    const text = getTextContent(content[0]);
+    const positions = nodes.map(node => text.indexOf(node.name));
+    assert.ok(positions.every(position => position >= 0));
+    assert.deepStrictEqual(
+      positions,
+      [...positions].sort((a, b) => a - b),
     );
   });
 
@@ -1908,6 +2383,50 @@ describe('McpResponse heap snapshot formatting', () => {
     );
     const toonDetailedText = getTextContent(toonDetailedResult.content[0]);
     assert.ok(toonDetailedText.includes('Test...'));
+  });
+
+  describe('duplicate string node IDs', () => {
+    const nodes = Array.from({length: 2000}, (_, i) => ({
+      id: i + 1,
+      selfSize: 1,
+      retainedSize: 1,
+      distance: 1,
+    }));
+    const group = {
+      value: 'duplicate',
+      count: nodes.length,
+      totalSelfSize: 2000,
+      totalRetainedSize: 2000,
+      nodes,
+    };
+
+    it('limits node IDs per group by default', async () => {
+      const response = new McpResponse(createMockServerConfig());
+      response.setHeapSnapshotDuplicateStrings([group]);
+      const result = await response.handle(createMockMcpContext());
+      const text = getTextContent(result.content[0]);
+      assert.ok(text.includes('"duplicate",2000,'));
+      assert.ok(text.includes('(+1990 omitted)'));
+      assert.ok(!text.includes('@2000'));
+      assert.deepStrictEqual(
+        Reflect.get(result.structuredContent, 'heapSnapshotDuplicateStrings'),
+        [{...group, nodes: nodes.slice(0, 10), omittedNodeIds: 1990}],
+      );
+    });
+
+    it('returns all node IDs when the limit covers the group', async () => {
+      const response = new McpResponse(createMockServerConfig());
+      response.setHeapSnapshotDuplicateStrings([group], {maxNodeIds: 2000});
+      const result = await response.handle(createMockMcpContext());
+      const text = getTextContent(result.content[0]);
+      assert.ok(text.includes('"duplicate",2000,'));
+      assert.ok(text.includes('@2000'));
+      assert.ok(!text.includes('omitted'));
+      assert.deepStrictEqual(
+        Reflect.get(result.structuredContent, 'heapSnapshotDuplicateStrings'),
+        [{...group, omittedNodeIds: 0}],
+      );
+    });
   });
 
   it('formats duplicate strings with pagination and object details', async () => {

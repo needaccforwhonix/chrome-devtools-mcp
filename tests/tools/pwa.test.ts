@@ -9,6 +9,7 @@ import {describe, it} from 'node:test';
 
 import sinon from 'sinon';
 
+import type {Target} from '../../src/third_party/browser.js';
 import {
   installPwa,
   uninstallPwa,
@@ -18,6 +19,10 @@ import {
 import {createHandlerMocks, createMockPuppeteerPage} from '../mocks.js';
 import {serverHooks} from '../server.js';
 import {getTextContent, withMcpContext} from '../utils.js';
+
+function isPrimaryPageTarget(target: Target, url: string): boolean {
+  return target.type() === 'page' && !target.subtype() && target.url() === url;
+}
 
 // The `PWA` CDP domain is only available over a pipe connection, which
 // `withMcpContext` uses by default.
@@ -178,6 +183,105 @@ describe('pwa', () => {
     sinon.assert.alwaysCalledWithExactly(response.setIncludePages, true);
   });
 
+  it('install_pwa rejects a file: bundle URL when fileNavigations is disabled', async () => {
+    const {context, response, args} = createHandlerMocks({
+      fileNavigations: false,
+    });
+
+    await assert.rejects(
+      installPwa(args).handler(
+        {
+          params: {
+            manifestId: 'isolated-app://app/',
+            installUrlOrBundleUrl: 'file:///tmp/app.swbn',
+          },
+        },
+        response,
+        context,
+      ),
+      /Navigating to file: URLs is not allowed/,
+    );
+    sinon.assert.notCalled(context.installPWA);
+  });
+
+  it('install_pwa rejects a restricted manifest ID or install URL', async () => {
+    const {context, response, args} = createHandlerMocks({
+      javascriptEvaluation: false,
+    });
+
+    await assert.rejects(
+      installPwa(args).handler(
+        {params: {manifestId: 'chrome://settings/', installUrlOrBundleUrl: ''}},
+        response,
+        context,
+      ),
+      /Navigating to chrome: URLs is not allowed/,
+    );
+    await assert.rejects(
+      installPwa(args).handler(
+        {
+          params: {
+            manifestId: 'https://example.com/',
+            installUrlOrBundleUrl: 'javascript:alert(1)',
+          },
+        },
+        response,
+        context,
+      ),
+      /Navigating to javascript: URLs is not allowed/,
+    );
+    sinon.assert.notCalled(context.installPWA);
+  });
+
+  it('install_pwa passes a file path through without URL validation', async () => {
+    const {context, response, args} = createHandlerMocks({
+      fileNavigations: false,
+    });
+    context.installPWA.resolves('isolated-app://app/');
+
+    await installPwa(args).handler(
+      {
+        params: {
+          manifestId: 'isolated-app://app/',
+          installUrlOrBundleUrl: '/tmp/app.swbn',
+        },
+      },
+      response,
+      context,
+    );
+
+    sinon.assert.calledOnceWithExactly(context.installPWA, {
+      manifestId: 'isolated-app://app/',
+      installUrlOrBundleUrl: '/tmp/app.swbn',
+      displayMode: undefined,
+    });
+  });
+
+  it('launch_pwa rejects file: and restricted URLs', async () => {
+    const {context, response, args} = createHandlerMocks({
+      fileNavigations: false,
+    });
+    const manifestId = 'https://example.com/pwa/';
+
+    await assert.rejects(
+      launchPwa(args).handler(
+        {params: {manifestId, url: 'file:///etc/passwd'}},
+        response,
+        context,
+      ),
+      /Navigating to file: URLs is not allowed/,
+    );
+    await assert.rejects(
+      launchPwa(args).handler(
+        {params: {manifestId, url: 'devtools://devtools/bundled/x.html'}},
+        response,
+        context,
+      ),
+      /Navigating to devtools: URLs is not allowed/,
+    );
+    sinon.assert.notCalled(context.launchPWA);
+  });
+
   it('launches an installed PWA in a standalone window', async () => {
     const {manifestId, startUrl} = setupPwaRoutes();
     await withMcpContext(
@@ -209,7 +313,7 @@ describe('pwa', () => {
         // running in standalone display mode.
         const appPage = context.browser
           .targets()
-          .find(t => t.url() === startUrl);
+          .find(t => isPrimaryPageTarget(t, startUrl));
         assert.ok(appPage, 'the launched app page should be a browser target');
         const page = await appPage.page();
         assert.ok(page, 'the launched app target should resolve to a Page');
@@ -262,9 +366,9 @@ describe('pwa', () => {
           `launch response should reference ${explicitUrl}`,
         );
 
-        const appTarget = context.browser.targets().find(target => {
-          return target.url() === explicitUrl;
-        });
+        const appTarget = context.browser
+          .targets()
+          .find(target => isPrimaryPageTarget(target, explicitUrl));
         assert.ok(appTarget, 'the explicit launch target should exist');
 
         await uninstallPwa(args).handler(
